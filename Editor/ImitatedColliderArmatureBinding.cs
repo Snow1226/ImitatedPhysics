@@ -1,62 +1,70 @@
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Animations;
-using VRC.SDKBase.Editor.BuildPipeline;
 
-public sealed class ImitatedColliderArmatureBinding : IVRCSDKPreprocessAvatarCallback
+internal static class ImitatedColliderArmatureBinding
 {
-    // The avatar armature transformation runs at SDK callback order -11000.
-    internal const int ArmatureTransformOrder = -11000;
-    private static readonly ConditionalWeakTable<GameObject, GameObject> Bindings =
-        new ConditionalWeakTable<GameObject, GameObject>();
+    private const string HolderName = "Imitated Physics Collider Bindings";
+    private const string Operation = "Refresh Imitated Collider Bindings";
+    private const string MenuPath = "GameObject/Imitated Physics/Refresh Collider Bindings";
 
-    public int callbackOrder => ArmatureTransformOrder - 1;
+    [MenuItem(MenuPath, true)]
+    private static bool CanRefreshSelected() =>
+        !EditorApplication.isPlayingOrWillChangePlaymode && Selection.activeGameObject &&
+        Selection.activeGameObject.scene.IsValid() && !EditorUtility.IsPersistent(Selection.activeGameObject);
 
-    public bool OnPreprocessAvatar(GameObject avatarRoot)
+    [MenuItem(MenuPath, false, 49)]
+    private static void RefreshSelected()
     {
-        RemoveBinding(avatarRoot);
-        var avatar = avatarRoot.transform;
-        var targets = new HashSet<Transform>();
+        var avatar = Selection.activeGameObject.transform;
+        if (Refresh(avatar))
+            EditorSceneManager.MarkSceneDirty(avatar.gameObject.scene);
+    }
+
+    internal static bool Refresh(Transform avatar)
+    {
+        var sources = new List<ConstraintSource>();
+        var seen = new HashSet<Transform>();
         foreach (var collider in avatar.GetComponentsInChildren<ImitatedPhysicsCollider>(true))
         {
             var target = collider.rootTransform;
-            if (target && target != collider.transform && target.IsChildOf(avatar))
-                targets.Add(target);
+            if (target && target != collider.transform && target.IsChildOf(avatar) && seen.Add(target))
+                sources.Add(new ConstraintSource { sourceTransform = target });
         }
-        if (targets.Count == 0)
-            return true;
 
-        // Modular Avatar preserves merged bones referenced by built-in constraints.
-        // The inactive constraint exists only while the avatar hierarchy is processed.
-        var holder = new GameObject("Imitated Physics Collider Bindings");
-        holder.SetActive(false);
-        holder.transform.SetParent(avatar, false);
-        var constraint = holder.AddComponent<ParentConstraint>();
-        foreach (var target in targets)
-            constraint.AddSource(new ConstraintSource { sourceTransform = target });
-        Bindings.Add(avatarRoot, holder);
-        return true;
-    }
+        // Preserve the authored bone references through armature processing using a
+        // serialized Unity constraint on an inactive object outside the bone chains.
+        var holder = avatar.Find(HolderName);
+        var constraint = holder && !holder.gameObject.activeSelf
+            ? holder.GetComponent<ParentConstraint>() : null;
+        if (holder && (!constraint || constraint.enabled || constraint.constraintActive))
+            throw new System.InvalidOperationException($"'{HolderName}' is already used by another object.");
+        if (sources.Count == 0 && !constraint)
+            return false;
 
-    internal static void RemoveBinding(GameObject avatarRoot)
-    {
-        if (!Bindings.TryGetValue(avatarRoot, out var holder))
-            return;
+        if (!constraint)
+        {
+            var bindingObject = new GameObject(HolderName);
+            bindingObject.SetActive(false);
+            bindingObject.transform.SetParent(avatar, false);
+            Undo.RegisterCreatedObjectUndo(bindingObject, Operation);
+            constraint = Undo.AddComponent<ParentConstraint>(bindingObject);
+            constraint.enabled = false;
+        }
+        else
+        {
+            var current = new List<ConstraintSource>();
+            constraint.GetSources(current);
+            if (current.Select(source => source.sourceTransform).SequenceEqual(sources.Select(source => source.sourceTransform)))
+                return false;
+        }
 
-        Bindings.Remove(avatarRoot);
-        if (holder)
-            Object.DestroyImmediate(holder);
-    }
-}
-
-public sealed class ImitatedColliderArmatureBindingCleanup : IVRCSDKPreprocessAvatarCallback
-{
-    public int callbackOrder => ImitatedColliderArmatureBinding.ArmatureTransformOrder + 1;
-
-    public bool OnPreprocessAvatar(GameObject avatarRoot)
-    {
-        ImitatedColliderArmatureBinding.RemoveBinding(avatarRoot);
+        Undo.RecordObject(constraint, Operation);
+        constraint.SetSources(sources);
+        PrefabUtility.RecordPrefabInstancePropertyModifications(constraint);
         return true;
     }
 }
