@@ -5,7 +5,7 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Animations;
 
-internal static class ImitatedColliderArmatureBinding
+public static class ImitatedColliderArmatureBinding
 {
     private const string HolderName = "Imitated Physics Collider Bindings";
     private const string Operation = "Refresh Imitated Collider Bindings";
@@ -24,7 +24,7 @@ internal static class ImitatedColliderArmatureBinding
             EditorSceneManager.MarkSceneDirty(avatar.gameObject.scene);
     }
 
-    internal static bool Refresh(Transform avatar)
+    public static bool Refresh(Transform avatar)
     {
         var sources = new List<ConstraintSource>();
         var seen = new HashSet<Transform>();
