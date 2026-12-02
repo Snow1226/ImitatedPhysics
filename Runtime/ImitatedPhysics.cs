@@ -16,7 +16,6 @@ public sealed class ImitatedPhysics : MonoBehaviour
     public enum ImmobileType { AllMotion, World }
     public enum LimitType { None, Angle, Hinge, Polar }
     public enum Permission { False, True, Other }
-    public enum Source { World, Avatar, Item }
     [Flags] public enum Sources { None = 0, World = 1, Avatar = 2, Item = 4, All = 7 }
     [Flags] public enum Players { None = 0, Self = 1, Others = 2, All = 3 }
 
@@ -78,9 +77,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
     [Header("Grab & Pose")]
     public Permission allowGrabbing = Permission.True;
-    public Players grabbingFilter = Players.All;
     public Permission allowPosing = Permission.True;
-    public Players posingFilter = Players.All;
     [Range(0, 1)] public float grabMovement = 0.5f;
     public bool snapToHand;
 
@@ -89,17 +86,15 @@ public sealed class ImitatedPhysics : MonoBehaviour
     [Range(0, 1)] public float boneOpacity = 0.5f;
     [Range(0, 1)] public float limitOpacity = 0.5f;
 
-    [Header("Unity Interaction Context")]
-    public Source source;
-    public Transform owner;
-    public Transform worldImmobileTransform;
-
     private const float ReferenceRate = 60f;
     private const float MaximumStep = 1f / 30f;
     private const int MaxSteps = 12;
     private const float AttachmentFollow = 0.02f;
     private const float RecoveryScale = 0.83f;
-    private static readonly HashSet<ImitatedPhysics> Active = new HashSet<ImitatedPhysics>();
+    private static readonly List<ImitatedPhysics> Active = new List<ImitatedPhysics>();
+    private static readonly Dictionary<Transform, ImitatedPhysics> RootOwners =
+        new Dictionary<Transform, ImitatedPhysics>();
+    private static bool rootOwnersDirty = true;
     private readonly List<ImitatedPhysics> dependencies = new List<ImitatedPhysics>();
     private int simulatedFrame = -1;
     private readonly List<Node> nodes = new List<Node>();
@@ -108,6 +103,9 @@ public sealed class ImitatedPhysics : MonoBehaviour
     private NativeArray<Particle> particles;
     private NativeArray<ImitatedPhysicsCollider.Geometry> colliderData;
     private bool dirty;
+    private bool retainedSkinningLeaf;
+    private bool singleChain;
+    private bool accumulateChainRotation;
     private Vector3 previousAnchor;
     private Vector3 previousWorldPosition;
     private Matrix4x4 previousParentInverse;
@@ -115,13 +113,22 @@ public sealed class ImitatedPhysics : MonoBehaviour
     private int grabbed = -1;
     private int posed = -1;
     private Transform hand;
-    private Transform actor;
     private Vector3 handOffset;
     private Vector3 posePosition;
 
     private Transform Root => rootTransform ? rootTransform : transform;
-    private Transform Owner => owner ? owner : Root.root;
-    private Transform WorldReference => worldImmobileTransform ? worldImmobileTransform : Owner;
+    private float RadiusScale
+    {
+        get
+        {
+            var root = Root;
+            // Match the world-space radius convention used for sphere colliders.
+            return Mathf.Max(root.TransformVector(Vector3.right).magnitude,
+                Mathf.Max(root.TransformVector(Vector3.up).magnitude, root.TransformVector(Vector3.forward).magnitude));
+        }
+    }
+    private Transform WorldReference => Root.root;
+    private bool NeedsRebuild => dirty || (!retainedSkinningLeaf && !particles.IsCreated);
     public bool IsGrabbed => grabbed >= 0 && hand;
     public bool IsPosed => posed >= 0;
 
@@ -141,9 +148,13 @@ public sealed class ImitatedPhysics : MonoBehaviour
         public bool pinned, restingContact;
         public float3 position, velocity, rest, direction, pivotDirection, previousOffset;
         public quaternion limitFrame;
+        public quaternion chainRotation;
         public float3 restGravityLocal, restGravityWorld;
-        public float pull, spring, stiffness, gravity, falloff, immobile, radius, segmentRadius;
+        public float pull, spring, momentum, stiffness, gravity, falloff, immobile, radius, segmentRadius;
+        public float attachmentGravityFalloff;
         public float pitch, yaw, stretchMotion, stretch, squish, grab;
+        public float3 positionBeforeGrabSolve;
+        public bool onGrabPath;
     }
 
     private void OnEnable()
@@ -155,9 +166,14 @@ public sealed class ImitatedPhysics : MonoBehaviour
     private void OnDisable()
     {
         Active.Remove(this);
+        MarkChainsDirty();
+        ClearSimulation();
+    }
+
+    private void ClearSimulation()
+    {
         dependencies.Clear();
         simulatedFrame = -1;
-        MarkChainsDirty();
         RestoreWrittenPose();
         DisposeBuffers();
         nodes.Clear();
@@ -167,14 +183,40 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
     private static void MarkChainsDirty()
     {
+        rootOwnersDirty = true;
         foreach (var component in Active)
             component.dirty = true;
     }
 
-    private void OnValidate() => dirty = true;
+    private void OnValidate()
+    {
+        dirty = true;
+        rootOwnersDirty = true;
+    }
     private void OnTransformChildrenChanged() => MarkChainsDirty();
     private void OnTransformParentChanged() => MarkChainsDirty();
     public void ApplyConfigurationChanges() => MarkChainsDirty();
+
+    private static void RefreshRootOwners()
+    {
+        if (!rootOwnersDirty)
+            return;
+
+        rootOwnersDirty = false;
+        RootOwners.Clear();
+        foreach (var chain in Active)
+            RootOwners.TryAdd(chain.Root, chain);
+
+        foreach (var chain in Active)
+        {
+            if (RootOwners[chain.Root] == chain || chain.nodes.Count == 0)
+                continue;
+            chain.ClearSimulation();
+            chain.dirty = true;
+        }
+    }
+
+    private bool OwnsRoot() => RootOwners.TryGetValue(Root, out var chain) && chain == this;
 
     private void DisposeBuffers()
     {
@@ -268,9 +310,21 @@ public sealed class ImitatedPhysics : MonoBehaviour
         if (ignoreTransforms != null && ignoreTransforms.Contains(child))
             return true;
 
+        if (child.childCount != 0 || child.localPosition.sqrMagnitude > 1e-10f)
+            return false;
+
         // A coincident leaf with no endpoint has no segment and cannot count as a branch.
-        return child.childCount == 0 && child.localPosition.sqrMagnitude <= 1e-10f &&
-            endpointPosition.sqrMagnitude <= 1e-12f;
+        if (endpointPosition.sqrMagnitude <= 1e-12f)
+            return true;
+
+        // A merged outfit can leave a skinning transform at the same pivot as its parent.
+        // Let it inherit the parent's pose without giving it an artificial segment.
+        string parentName = child.parent.name;
+        string childName = child.name;
+        return childName.Length > parentName.Length && childName[parentName.Length] == '$' &&
+            childName.StartsWith(parentName, StringComparison.Ordinal) &&
+            Guid.TryParse(childName.Substring(parentName.Length + 1), out _) &&
+            child.GetComponents<Component>().Length == 1 && !HasOtherChainRoot(child);
     }
 
     private void Rebuild()
@@ -280,11 +334,27 @@ public sealed class ImitatedPhysics : MonoBehaviour
         nodes.Clear();
         ReleaseGrabs();
         ReleasePoses();
+        retainedSkinningLeaf = IsRetainedSkinningLeaf(Root);
+        if (retainedSkinningLeaf)
+        {
+            dirty = false;
+            return;
+        }
+
         AddNode(Root, -1, 0, true);
         particles = new NativeArray<Particle>(nodes.Count, Allocator.Persistent);
+        bool unbranchedBelowRoot = true;
         int maxDepth = 1;
         foreach (var node in nodes)
+        {
             maxDepth = Mathf.Max(maxDepth, node.depth);
+            if (node.parent >= 0 && node.childCount > 1)
+                unbranchedBelowRoot = false;
+        }
+        singleChain = unbranchedBelowRoot && nodes[0].childCount <= 1;
+        // Ignore pins each branch start when only the root splits, so the
+        // remaining bones in each branch can carry their own accumulated bend.
+        accumulateChainRotation = singleChain || (unbranchedBelowRoot && multiChildType == MultiChildType.Ignore);
 
         for (int i = 0; i < nodes.Count; i++)
         {
@@ -306,8 +376,10 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     ? (float3)(Quaternion.Inverse(parent.bone.rotation) * Vector3.down)
                     : new float3(0f, -1f, 0f),
                 pull = Mathf.Clamp01(Value(pull, pullCurve, t)),
-                spring = Mathf.Clamp01(integrationType == IntegrationType.Advanced
-                    ? Value(momentum, momentumCurve, t) : Value(spring, springCurve, t)),
+                spring = integrationType == IntegrationType.Simplified
+                    ? Mathf.Clamp01(Value(spring, springCurve, t)) : 0f,
+                momentum = integrationType == IntegrationType.Advanced
+                    ? Mathf.Clamp01(Value(momentum, momentumCurve, t)) : 0f,
                 stiffness = Mathf.Clamp01(Value(stiffness, stiffnessCurve, t)),
                 gravity = Mathf.Clamp(Value(gravity, gravityCurve, t), -1f, 1f),
                 falloff = Mathf.Clamp01(Value(gravityFalloff, gravityFalloffCurve, t)),
@@ -329,6 +401,16 @@ public sealed class ImitatedPhysics : MonoBehaviour
         previousParentInverse = Root.parent ? Root.parent.worldToLocalMatrix : Matrix4x4.identity;
         previousRootRotation = Root.rotation;
         dirty = false;
+    }
+
+    private bool IsRetainedSkinningLeaf(Transform root)
+    {
+        var parent = root.parent;
+        // A hierarchy rewrite can leave an old skinning bone as a leaf below
+        // its same-named replacement, while the physics host stays at the joint.
+        return rootTransform && parent && parent.parent && transform.parent == parent.parent &&
+            root.childCount == 0 && parent.childCount > 1 && root.name == parent.name &&
+            root.GetComponents<Component>().Length == 1;
     }
 
     private static float Value(float value, AnimationCurve curve, float t)
@@ -427,9 +509,10 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
         if (allowCollision != Permission.False)
         {
+            var avatarAnimator = allowCollision == Permission.Other ? Root.GetComponentInParent<Animator>(true) : null;
             foreach (var collider in ImitatedPhysicsCollider.Active)
             {
-                if (collider && collider.isAvatar && AcceptsAvatarCollider(collider) && uniqueColliders.Add(collider))
+                if (collider && collider.isAvatar && AcceptsAvatarCollider(collider, avatarAnimator) && uniqueColliders.Add(collider))
                     geometry.Add(collider.Sample());
             }
         }
@@ -444,14 +527,14 @@ public sealed class ImitatedPhysics : MonoBehaviour
             colliderData[i] = geometry[i];
     }
 
-    private bool AcceptsAvatarCollider(ImitatedPhysicsCollider collider)
+    private bool AcceptsAvatarCollider(ImitatedPhysicsCollider collider, Animator avatarAnimator)
     {
         if (allowCollision == Permission.True)
             return true;
-        if (source != Source.Avatar)
+        if (!avatarAnimator)
             return (collisionFilter & Sources.Avatar) != 0;
 
-        var player = collider.Root.IsChildOf(Owner) ? Players.Self : Players.Others;
+        var player = collider.Root.IsChildOf(avatarAnimator.transform) ? Players.Self : Players.Others;
         return (avatarCollisionFilter & player) != 0;
     }
 
@@ -461,29 +544,74 @@ public sealed class ImitatedPhysics : MonoBehaviour
     public bool TryGrab(Transform bone, Transform handTransform, Vector3 contact, Transform actorOwner = null)
     {
         if (!isActiveAndEnabled || !bone || !handTransform || IsGrabbed ||
-            !InteractionAllowed(allowGrabbing, grabbingFilter, actorOwner))
+            allowGrabbing == Permission.False)
             return false;
-        if (dirty || !particles.IsCreated)
+
+        RefreshRootOwners();
+        if (!OwnsRoot())
+            return false;
+
+        float distance = float.PositiveInfinity;
+        int segment = FindGrabSegment(bone, contact, 0f, ref distance);
+        if (segment < 0)
+            return false;
+
+        GrabSegment(segment, handTransform);
+        return true;
+    }
+
+    internal static ImitatedPhysics GrabClosest(Transform handTransform, float reach)
+    {
+        RefreshRootOwners();
+        ImitatedPhysics target = null;
+        int closestSegment = -1;
+        float distance = float.PositiveInfinity;
+        foreach (var chain in Active)
+        {
+            if (!chain.isActiveAndEnabled || !chain.OwnsRoot() || chain.IsGrabbed ||
+                chain.allowGrabbing != Permission.True)
+                continue;
+
+            int segment = chain.FindGrabSegment(null, handTransform.position, reach, ref distance);
+            if (segment < 0)
+                continue;
+
+            target = chain;
+            closestSegment = segment;
+        }
+
+        if (target)
+            target.GrabSegment(closestSegment, handTransform);
+        return target;
+    }
+
+    internal bool IsGrabbedBy(Transform handTransform) => IsGrabbed && hand == handTransform;
+
+    private int FindGrabSegment(Transform bone, Vector3 contact, float reach, ref float distance)
+    {
+        if (NeedsRebuild)
         {
             RefreshDependencies();
             Rebuild();
         }
 
         int best = -1;
-        float distance = float.PositiveInfinity;
+        float radiusScale = RadiusScale;
         for (int i = 1; i < nodes.Count; i++)
         {
-            if (nodes[i].pinned || (nodes[i].bone != bone && nodes[nodes[i].parent].bone != bone))
+            if (nodes[i].pinned || (bone && nodes[i].bone != bone && nodes[nodes[i].parent].bone != bone))
                 continue;
             var particle = particles[i];
-            if (particle.radius <= 0f)
+            float worldRadius = particle.radius * radiusScale;
+            if (worldRadius <= 0f)
                 continue;
             var pivot = (Vector3)particles[nodes[i].parent].position;
             var tip = (Vector3)particle.position;
             var segment = tip - pivot;
             float fraction = Mathf.Clamp01(Vector3.Dot(contact - pivot, segment) / Mathf.Max(segment.sqrMagnitude, 1e-12f));
             float d = (pivot + fraction * segment - contact).sqrMagnitude;
-            if (d > particle.radius * particle.radius)
+            float combinedRadius = worldRadius + reach;
+            if (d > combinedRadius * combinedRadius)
                 continue;
             if (d < distance)
             {
@@ -491,19 +619,20 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 distance = d;
             }
         }
-        if (best < 0)
-            return false;
-        if (posed == best) ReleasePoses();
-        grabbed = best;
+        return best;
+    }
+
+    private void GrabSegment(int segment, Transform handTransform)
+    {
+        if (posed == segment) ReleasePoses();
+        grabbed = segment;
         hand = handTransform;
-        actor = actorOwner;
-        handOffset = snapToHand ? Vector3.zero : hand.InverseTransformPoint((Vector3)particles[best].position);
-        return true;
+        handOffset = snapToHand ? Vector3.zero : hand.InverseTransformPoint((Vector3)particles[segment].position);
     }
 
     public bool TryPose()
     {
-        if (!IsGrabbed || !InteractionAllowed(allowPosing, posingFilter, actor))
+        if (!IsGrabbed || allowPosing == Permission.False)
             return false;
         posed = grabbed;
         posePosition = Root.InverseTransformPoint((Vector3)particles[grabbed].position);
@@ -515,14 +644,9 @@ public sealed class ImitatedPhysics : MonoBehaviour
     {
         grabbed = -1;
         hand = null;
-        actor = null;
     }
 
     public void ReleasePoses() => posed = -1;
-
-    private bool InteractionAllowed(Permission permission, Players players, Transform actorOwner)
-        => permission == Permission.True || permission == Permission.Other &&
-           (players & (actorOwner == Owner ? Players.Self : Players.Others)) != 0;
 
     private void RefreshDependencies()
     {
@@ -545,6 +669,9 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
     private void SimulateInOrder()
     {
+        RefreshRootOwners();
+        if (!OwnsRoot())
+            return;
         if (simulatedFrame == Time.frameCount)
             return;
         simulatedFrame = Time.frameCount;
@@ -557,7 +684,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 dependency.SimulateInOrder();
 
         ImitatedConstraint.EvaluateBeforePhysics(Root);
-        if (dirty || !particles.IsCreated)
+        if (NeedsRebuild)
             Rebuild();
         if (nodes.Count < 2)
             return;
@@ -580,7 +707,12 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
         Vector3 anchor = Root.position;
         bool advancedStretch = version == PhysBoneVersion.Version1_1 && integrationType == IntegrationType.Advanced;
-        float maximumStep = advancedStretch ? 1f / ReferenceRate : MaximumStep;
+        bool gravityDrivenBranches = version == PhysBoneVersion.Version1_1 &&
+            integrationType == IntegrationType.Simplified && !singleChain && accumulateChainRotation &&
+            limitType == LimitType.Angle && Mathf.Abs(gravity) >= 0.65f;
+        // Resolve angular limits and contact in smaller increments on hanging
+        // branches that receive most of their restoring force from gravity.
+        float maximumStep = advancedStretch || gravityDrivenBranches ? 1f / ReferenceRate : MaximumStep;
         float elapsed = Mathf.Min(Time.deltaTime, 0.2f);
         int steps = Mathf.Min(MaxSteps, Mathf.CeilToInt(elapsed / maximumStep));
         if ((anchor - previousAnchor).sqrMagnitude > ResetDistanceSquared())
@@ -591,6 +723,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 particle.position = particle.rest;
                 particle.velocity = float3.zero;
                 particle.restingContact = false;
+                particle.attachmentGravityFalloff = 0f;
                 particles[i] = particle;
             }
             previousAnchor = anchor;
@@ -608,8 +741,11 @@ public sealed class ImitatedPhysics : MonoBehaviour
             {
                 particles = particles, colliders = colliderData, colliderCount = geometry.Count,
                 integration = integrationType, version = version, limit = limitType,
+                singleChain = singleChain,
+                accumulateChainRotation = accumulateChainRotation,
                 steps = steps, deltaTime = elapsed / steps, start = (float3)previousAnchor, end = (float3)anchor,
                 grabbed = grabbed, posed = posed, immobileType = immobileType,
+                radiusScale = RadiusScale,
                 worldMotion = worldMotion,
                 rootMotion = ToMath(Root.rotation * Quaternion.Inverse(previousRootRotation)),
                 attachmentFollow = Root.parent ? AttachmentFollow : 1f,
@@ -811,15 +947,21 @@ public sealed class ImitatedPhysics : MonoBehaviour
         public float4x4 parentMotion;
         public quaternion rootMotion;
         public ImmobileType immobileType;
-        public float deltaTime, attachmentFollow;
+        public float deltaTime, attachmentFollow, radiusScale;
         public IntegrationType integration;
         public PhysBoneVersion version;
         public LimitType limit;
+        public bool singleChain;
+        public bool accumulateChainRotation;
 
         public void Execute()
         {
             float frameTime = deltaTime * ReferenceRate;
             bool stabilizeShortLinks = version == PhysBoneVersion.Version1_1 && integration == IntegrationType.Advanced;
+            var anchorStep = (end - start) / steps;
+            float verticalStep = math.abs(anchorStep.y);
+            float verticalWeight = math.smoothstep(0.55f, 0.95f,
+                verticalStep / math.max(1e-6f, math.length(anchorStep)));
             var lastParentMotion = float4x4.identity;
             var incrementalRotation = steps == 1 ? rootMotion : math.slerp(quaternion.identity, rootMotion, 1f / steps);
             for (int step = 1; step <= steps; step++)
@@ -842,6 +984,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 Transport(root.position, nextRoot, motion, incrementalRotation);
                 root.position = nextRoot;
                 root.direction = float3.zero;
+                root.chainRotation = quaternion.identity;
                 particles[0] = root;
                 for (int i = 1; i < particles.Length; i++)
                 {
@@ -849,7 +992,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     var parent = particles[p.parent];
                     float length = math.length(p.direction);
                     var baseAxis = math.normalizesafe(p.direction, new float3(0, 1, 0));
-                    var inherited = parent.parent < 0 ? quaternion.identity
+                    var inherited = accumulateChainRotation ? parent.chainRotation : parent.parent < 0 ? quaternion.identity
                         : FromTo(parent.direction, parent.position - particles[parent.parent].position);
                     var axis = math.mul(inherited, baseAxis);
                     var neutral = parent.position + axis * length;
@@ -857,11 +1000,16 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     {
                         p.velocity = float3.zero;
                         p.position = neutral;
+                        p.chainRotation = inherited;
                         particles[i] = p;
                         continue;
                     }
 
                     var previous = p.position;
+                    float momentumAfterImpulse = 1f;
+                    float settlingWeight = 0f;
+                    float pullMomentumDamping = 0f;
+                    float verticalAttachmentFollow = 0f;
                     if (stabilizeShortLinks && i != grabbed && i != posed)
                     {
                         var pivotMovement = parent.position + p.previousOffset - previous;
@@ -869,7 +1017,42 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         float shortness = math.saturate(1f - 2f * length / math.max(1e-6f, parentLength));
                         // Small links otherwise see a disproportionately large angular impulse when their pivot moves.
                         float carry = shortness * 0.68f;
+                        if (singleChain && immobileType == ImmobileType.World && parent.parent >= 0)
+                        {
+                            // Carry more of the pivot travel through a world-immobile chain
+                            // so successive links do not amplify abrupt turns toward the tip.
+                            float depth = (float)i / (particles.Length - 1);
+                            float worldImmobility = math.smoothstep(0.5f, 1f, p.immobile);
+                            float normalFollow = 0.48f * math.smoothstep(0.15f, 0.85f, depth);
+                            float pivotSpeed = math.length(pivotMovement) / (length * frameTime);
+                            float downstream = math.smoothstep(0.18f, 0.50f, depth);
+                            float rapidFollow = 0.95f * downstream;
+                            float impulse = math.smoothstep(0.08f, 0.32f, pivotSpeed);
+                            float follow = worldImmobility *
+                                math.lerp(normalFollow, rapidFollow, impulse);
+                            carry = math.lerp(carry, 1f, follow);
+
+                            // Pull and stiffness are sampled from the force curves at this link.
+                            // Use that resistance to shed momentum only during a sharp pivot movement.
+                            float resistance = 1f - (1f - p.pull) * (1f - p.stiffness);
+                            float damping = 1.65f * worldImmobility * downstream * impulse * resistance;
+                            momentumAfterImpulse = 1f - math.min(0.9f, damping);
+                            settlingWeight = worldImmobility * downstream * (1f - impulse);
+                            pullMomentumDamping = worldImmobility * downstream * math.lerp(0.53f, 1f, p.stiffness);
+                        }
                         previous += pivotMovement * carry;
+                        if (singleChain && immobileType == ImmobileType.World && verticalWeight > 0f)
+                        {
+                            // Fast vertical travel over a short link can turn a small
+                            // change in position into a large swing at the attachment.
+                            float relativeSpeed = verticalStep / (length * frameTime);
+                            float verticalFollow = verticalWeight * math.smoothstep(0.035f, 0.18f, relativeSpeed) *
+                                math.smoothstep(0.5f, 1f, p.immobile);
+                            previous.y += pivotMovement.y * (1f - carry) * (0.52f * verticalFollow);
+                            momentumAfterImpulse *= 1f - 0.30f * verticalFollow;
+                            if (parent.parent < 0)
+                                verticalAttachmentFollow = verticalFollow;
+                        }
                     }
                     bool advanced = integration == IntegrationType.Advanced;
                     bool legacy = version == PhysBoneVersion.Version1_0;
@@ -880,34 +1063,84 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         ? math.dot(down, math.mul(inherited, p.restGravityWorld))
                         : math.dot(axis, math.normalizesafe(previous - parent.position, axis));
                     float gravity = p.gravity * (1f - p.falloff * math.saturate(alignment));
-                    float effectivePull = p.pull;
-                    if (!advanced && p.spring > 0.2f)
+                    float tippingWeight = 0f;
+                    float uprightReturn = 0f;
+                    if (!legacy && !advanced && particles.Length == 2 && limit == LimitType.Angle &&
+                        p.falloff > 0f && i != grabbed && i != posed &&
+                        math.dot(axis, p.restGravityWorld) * math.sign(p.gravity) < 0f)
+                    {
+                        // A constrained segment that faces against gravity stays off its
+                        // authored gravity reference while tilted. Build up that effect
+                        // over time so a brief change in pose does not tip the segment.
+                        float attachmentTilt = math.length(p.restGravityWorld - down);
+                        float tiltFalloff = math.saturate(1.35f * attachmentTilt);
+                        float release = math.smoothstep(0.015f, 0.12f, p.attachmentGravityFalloff - tiltFalloff) *
+                            (1f - math.smoothstep(0.35f, 0.65f, attachmentTilt));
+                        uprightReturn = release * p.falloff;
+                        // The fall is speed-limited while the tilt builds or is held.
+                        // Release the limit as the attachment moves back toward upright.
+                        tippingWeight = p.falloff * math.smoothstep(0.18f, 0.42f, attachmentTilt) * (1f - release);
+                        float responseTime = tiltFalloff > p.attachmentGravityFalloff
+                            ? 0.34f : math.lerp(0.075f, 0.04f, release);
+                        p.attachmentGravityFalloff = math.lerp(p.attachmentGravityFalloff, tiltFalloff,
+                            1f - math.exp(-deltaTime / responseTime));
+                        float heldFraction = p.attachmentGravityFalloff / math.max(1e-5f, tiltFalloff);
+                        float heldTilt = p.attachmentGravityFalloff * math.smoothstep(0.40f, 0.85f, heldFraction);
+                        float swingFalloff = (1f - math.saturate(alignment)) *
+                            (1f - 0.85f * math.smoothstep(0.18f, 0.45f, attachmentTilt));
+                        float falloffAngle = math.max(swingFalloff, heldTilt);
+                        gravity = p.gravity * math.lerp(1f, falloffAngle, p.falloff);
+                    }
+                    float effectivePull = math.saturate(p.pull * (1f + 0.85f * uprightReturn));
+                    if (advanced && !legacy && particles.Length == 2 && limit == LimitType.None &&
+                        math.abs(p.gravity) < 1e-6f && p.immobile <= 0f && i != grabbed && i != posed)
+                    {
+                        // A stiff single segment retains its orientation during a turn.
+                        // Keep full Pull available, but let stiffness resist a partial pull.
+                        float orientationHold = p.stiffness * math.smoothstep(0.55f, 0.85f, p.stiffness);
+                        effectivePull *= 1f - orientationHold * (1f - p.pull);
+                    }
+                    float spring = p.spring;
+                    if (!advanced && !legacy && particles.Length == 2 && limit == LimitType.Hinge &&
+                        i != grabbed && i != posed)
+                    {
+                        // A tight hinge limits how much swing can build up on a single link.
+                        // Keep strong springs responsive instead of letting them stay at the stop.
+                        float narrowHinge = 1f - math.smoothstep(math.radians(20f), math.radians(45f), p.pitch);
+                        spring *= 1f - 0.145f * narrowHinge * math.smoothstep(0.85f, 1f, spring);
+                    }
+                    if (!advanced && spring > 0.2f)
                     {
                         // Simplified springs with high bounce restore more slowly.
                         // Keep full pull authoritative at the top of the range.
-                        float bounce = p.spring * p.spring * p.spring - 0.008f;
+                        float bounce = spring * spring * spring - 0.008f;
                         float pullScale = math.max(0.04f, 1f - 1.43f * bounce);
                         effectivePull *= math.lerp(pullScale, 1f, p.pull * p.pull);
                     }
+                    bool hangingBranch = !advanced && !legacy && !singleChain && accumulateChainRotation &&
+                        limit == LimitType.Angle;
+                    float clothDamping = hangingBranch
+                        ? math.smoothstep(0.65f, 1f, math.abs(gravity)) *
+                          (1f - math.smoothstep(0.20f, 0.45f, p.spring))
+                        : 0f;
                     // Legacy Simplified restores faster than either newer Simplified or Advanced.
                     float recoveryRate = legacy && !advanced ? 1.48f : RecoveryScale;
-                    float recovery = 1f - math.pow(1f - effectivePull, frameTime * recoveryRate);
-                    float momentumRetention = p.spring * (0.8f + 0.25f * p.spring);
-                    float retention = math.pow(math.min(0.96f, momentumRetention), frameTime);
-                    var candidate = previous + p.velocity * (retention * deltaTime);
-
-                    // Stiffness transfers the pivot motion while retaining the segment's previous orientation.
-                    if (advanced && p.stiffness > 0f)
+                    if (clothDamping > 0f && i != grabbed && i != posed)
                     {
-                        var held = parent.position + math.normalizesafe(p.previousOffset, axis) * length;
-                        float stiffness = p.stiffness;
-                        if (legacy)
-                            stiffness *= 1f - 2f * math.max(0f, stiffness - 0.2f) * (1f - stiffness);
-                        float hold = 1f - math.pow(1f - stiffness, frameTime);
-                        if (i != grabbed && i != posed)
-                            candidate = math.lerp(candidate, held, hold);
+                        // A lifted hanging branch should fall back under gravity
+                        // without accelerating its small movements near vertical.
+                        var direction = math.normalizesafe(previous - parent.position, axis);
+                        float lift = 1f - math.dot(direction, down * math.sign(gravity));
+                        recoveryRate *= 1f + 0.24f * clothDamping * math.smoothstep(0.16f, 0.36f, lift);
                     }
-
+                    if (legacy && !advanced && singleChain && particles.Length > 3)
+                    {
+                        // The tip of a long chain follows bends from its ancestors
+                        // before returning to its local rest direction.
+                        float depth = (float)i / (particles.Length - 1);
+                        recoveryRate *= math.lerp(1f, 0.58f, math.smoothstep(0.25f, 1f, depth));
+                    }
+                    float recovery = 1f - math.pow(1f - effectivePull, frameTime * recoveryRate);
                     var target = neutral;
                     if (!legacy && math.abs(gravity) > 0f)
                     {
@@ -917,6 +1150,41 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     }
                     if (i == grabbed)
                         target = grabTarget;
+
+                    float momentumRetention = advanced ? p.momentum : spring * (0.8f + 0.25f * spring);
+                    momentumRetention *= 1f - 0.46f * clothDamping;
+                    float retention = math.pow(math.min(0.96f, momentumRetention) * momentumAfterImpulse, frameTime);
+                    if (settlingWeight > 0f)
+                    {
+                        // Once the pivot slows, damp the return and dissipate more on the rebound.
+                        // The damping limit follows the local pull strength and the substep size.
+                        float outward = math.saturate(math.dot(
+                            math.normalizesafe(previous - target), math.normalizesafe(p.velocity)));
+                        float pullStep = math.sqrt(recovery);
+                        float criticalRetention = (1f - pullStep) / (1f + pullStep);
+                        float dampingWeight = settlingWeight * math.lerp(0.55f, 1f, outward);
+                        retention = math.lerp(retention, math.min(retention, criticalRetention), dampingWeight);
+                    }
+                    var candidate = previous + p.velocity * (retention * deltaTime);
+                    bool gravityCanSquish = !legacy && limit != LimitType.None && math.abs(gravity) > 1e-6f &&
+                        p.stretchMotion > 0f && p.squish > 0f;
+
+                    // Stiffness transfers the pivot motion while retaining the segment's previous orientation.
+                    if (advanced && p.stiffness > 0f)
+                    {
+                        // Retain the compressed length while gravity pushes against an angular limit.
+                        // Restoring the full length here would undo squish on every substep.
+                        float heldLength = gravityCanSquish ? math.length(p.previousOffset) : length;
+                        var held = parent.position + math.normalizesafe(p.previousOffset, axis) * heldLength;
+                        float stiffness = p.stiffness;
+                        if (legacy)
+                            stiffness *= 1f - 2f * math.max(0f, stiffness - 0.2f) * (1f - stiffness);
+                        float hold = 1f - math.pow(1f - stiffness, frameTime);
+                        if (i != grabbed && i != posed)
+                            candidate = math.lerp(candidate, held, hold);
+                    }
+
+                    var beforePull = candidate;
                     candidate = !legacy && math.abs(gravity) > 0f && i != grabbed
                         ? RecoverAgainstGravity(candidate, target, parent.position, p.pivotDirection, recovery)
                         : math.lerp(candidate, target, recovery);
@@ -927,6 +1195,9 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         float gravityStep = p.pull > 1e-5f ? recovery / p.pull : frameTime * RecoveryScale;
                         candidate += down * (gravity * length * gravityStep);
                     }
+                    // Pull still changes the pose, but its correction should not fully
+                    // accumulate as momentum in a world-immobile Advanced chain.
+                    var pullDisplacement = candidate - beforePull;
                     bool interacting = i == grabbed || i == posed;
                     if (i == grabbed)
                     {
@@ -936,13 +1207,52 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     if (i == posed)
                         candidate = poseTarget;
 
+                    if (verticalAttachmentFollow > 0f)
+                    {
+                        var direction = math.normalizesafe(candidate - parent.position, axis);
+                        float bend = 1f - math.dot(direction, axis);
+                        float liftCorrection = 0.52f * verticalAttachmentFollow *
+                            math.smoothstep(0.022f, 0.072f, bend);
+                        candidate = math.lerp(candidate, neutral, liftCorrection);
+                    }
+
                     bool stretchable = version == PhysBoneVersion.Version1_1;
                     float min = stretchable ? length * (1f - p.squish) : length;
                     float max = stretchable ? length * (1f + p.stretch) : length;
-                    float wanted = math.length(candidate - parent.position);
-                    float segmentLength = math.clamp(math.lerp(length, wanted, interacting ? 1f : p.stretchMotion), min, max);
+                    float segmentLength = length;
+                    if (min < length || max > length)
+                    {
+                        float wanted = math.length(candidate - parent.position);
+                        if (!interacting && advanced && gravityCanSquish && p.stiffness > 0f)
+                            wanted = math.lerp(wanted, math.length(beforePull - parent.position), p.stiffness);
+                        if (!interacting && p.stretchMotion < 1f)
+                        {
+                            // Apply Stretch Motion to the new displacement. Carry the existing
+                            // deformation forward with pull so it is only attenuated once.
+                            float relaxedLength = math.lerp(math.length(p.previousOffset), length, recovery);
+                            wanted = p.stretchMotion > 0f ? math.lerp(relaxedLength, wanted, p.stretchMotion) : length;
+                        }
+                        segmentLength = math.clamp(wanted, min, max);
+                    }
                     var frame = math.mul(quaternion.LookRotationSafe(math.mul(inherited, p.pivotDirection), axis), p.limitFrame);
                     candidate = Constrain(candidate, parent.position, axis, frame, segmentLength, p);
+
+                    if (tippingWeight > 0f)
+                    {
+                        // Keep the tilt response within the angular speed of a fall,
+                        // including momentum accumulated before the gravity builds up.
+                        var previousDirection = math.normalizesafe(p.previousOffset, axis);
+                        var direction = math.normalizesafe(candidate - parent.position, axis);
+                        float angle = math.acos(math.clamp(math.dot(previousDirection, direction), -1f, 1f));
+                        float maximumStep = math.radians(150f) * deltaTime;
+                        if (angle > maximumStep)
+                        {
+                            float progress = math.lerp(1f, maximumStep / angle, tippingWeight);
+                            var turn = math.slerp(quaternion.identity, FromTo(previousDirection, direction), progress);
+                            candidate = Constrain(parent.position + math.mul(turn, previousDirection) * segmentLength,
+                                parent.position, axis, frame, segmentLength, p);
+                        }
+                    }
 
                     var integrated = candidate;
                     for (int pass = 0; pass < 4; pass++)
@@ -951,7 +1261,8 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         for (int c = 0; c < colliderCount; c++)
                         {
                             var collider = colliders[c];
-                            var push = Push(parent.position, candidate, p.segmentRadius, p.radius, collider);
+                            var push = Push(parent.position, candidate,
+                                p.segmentRadius * radiusScale, p.radius * radiusScale, collider);
                             candidate += push;
                             correction += math.abs(push);
                         }
@@ -986,7 +1297,12 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     if (contactSettling <= 0f)
                         p.restingContact = false;
                     p.position = candidate;
-                    p.velocity = (integrated - previous) / deltaTime;
+                    if (accumulateChainRotation)
+                    {
+                        // Compose the upstream bend in the same order as the output transforms.
+                        p.chainRotation = math.mul(FromTo(axis, candidate - parent.position), inherited);
+                    }
+                    p.velocity = (integrated - previous - pullDisplacement * pullMomentumDamping) / deltaTime;
                     var collisionNormal = math.normalizesafe(collisionCorrection);
                     // Cancel motion into the contact without feeding the positional push into momentum.
                     p.velocity -= collisionNormal * math.min(0f, math.dot(p.velocity, collisionNormal));
@@ -996,6 +1312,125 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     particles[i] = p;
                 }
             }
+
+            if (grabbed > 0)
+                SolveGrabChain();
+        }
+
+        private void SolveGrabChain()
+        {
+            var tip = particles[grabbed];
+            int anchor = tip.parent;
+            if (anchor <= 0 || particles[anchor].pinned || tip.grab <= 0f)
+                return;
+
+            // A pinned branch start is an anchor just like the root.
+            while (anchor > 0 && !particles[anchor].pinned)
+                anchor = particles[anchor].parent;
+
+            for (int i = 0; i < particles.Length; i++)
+            {
+                var p = particles[i];
+                p.positionBeforeGrabSolve = p.position;
+                p.onGrabPath = false;
+                particles[i] = p;
+            }
+            for (int i = grabbed; i != anchor; i = particles[i].parent)
+            {
+                var p = particles[i];
+                p.onGrabPath = true;
+                particles[i] = p;
+            }
+
+            float strength = tip.grab >= 0.999f ? 1f : 1f - math.exp(-tip.grab * 38f * deltaTime * steps);
+            var target = math.lerp(tip.position, grabTarget, strength);
+            var anchorParticle = particles[anchor];
+            var anchorPosition = anchorParticle.position;
+            var anchorRotation = quaternion.identity;
+            if (anchorParticle.parent >= 0)
+            {
+                anchorRotation = accumulateChainRotation ? anchorParticle.chainRotation :
+                    FromTo(anchorParticle.direction, anchorPosition - particles[anchorParticle.parent].position);
+            }
+
+            SeedGrabBend(anchorPosition, target);
+            for (int pass = 0; pass < 8; pass++)
+            {
+                var p = particles[grabbed];
+                p.position = target;
+                particles[grabbed] = p;
+
+                // Pull the ancestors toward the hand, then project forward from the anchor
+                // so segment lengths, authored limits, and collider contacts are retained.
+                for (int i = grabbed; particles[i].parent != anchor; i = particles[i].parent)
+                {
+                    p = particles[i];
+                    var parent = particles[p.parent];
+                    float length = math.distance(p.positionBeforeGrabSolve, parent.positionBeforeGrabSolve);
+                    var backwards = math.normalizesafe(parent.position - p.position,
+                        math.normalizesafe(-p.direction));
+                    parent.position = p.position + backwards * length;
+                    particles[p.parent] = parent;
+                }
+                anchorParticle.chainRotation = anchorRotation;
+                particles[anchor] = anchorParticle;
+
+                for (int i = anchor + 1; i <= grabbed; i++)
+                {
+                    p = particles[i];
+                    if (!p.onGrabPath)
+                        continue;
+                    var parent = particles[p.parent];
+                    float length = math.distance(p.positionBeforeGrabSolve, parent.positionBeforeGrabSolve);
+                    var inherited = parent.chainRotation;
+                    var axis = math.mul(inherited, math.normalizesafe(p.direction, new float3(0f, 1f, 0f)));
+                    var frame = math.mul(quaternion.LookRotationSafe(math.mul(inherited, p.pivotDirection), axis), p.limitFrame);
+                    var constrained = Constrain(p.position, parent.position, axis, frame, length, p);
+                    for (int c = 0; c < colliderCount; c++)
+                        constrained += Push(parent.position, constrained,
+                            p.segmentRadius * radiusScale, p.radius * radiusScale, colliders[c]);
+                    p.position = Constrain(constrained, parent.position, axis, frame, length, p);
+                    p.chainRotation = math.mul(FromTo(axis, p.position - parent.position), inherited);
+                    particles[i] = p;
+                }
+
+                if (math.distancesq(particles[grabbed].position, target) < 1e-8f)
+                    break;
+            }
+
+            for (int i = anchor + 1; i < particles.Length; i++)
+            {
+                var p = particles[i];
+                var parent = particles[p.parent];
+                if (!p.onGrabPath)
+                    p.position += parent.position - parent.positionBeforeGrabSolve;
+                else
+                {
+                    // Do not turn the positional grab correction into release velocity.
+                    var axis = math.normalizesafe(p.position - parent.position);
+                    p.velocity -= axis * math.dot(p.velocity, axis);
+                }
+                particles[i] = p;
+            }
+        }
+
+        private void SeedGrabBend(float3 anchor, float3 target)
+        {
+            var tip = particles[grabbed];
+            var offset = tip.position - anchor;
+            var targetOffset = target - anchor;
+            var axis = math.normalizesafe(offset);
+            if (math.lengthsq(targetOffset) >= math.lengthsq(offset) ||
+                math.dot(axis, math.normalizesafe(targetOffset)) < 0.999f)
+                return;
+
+            var parent = particles[tip.parent];
+            var jointOffset = parent.position - anchor;
+            if (math.lengthsq(math.cross(jointOffset, axis)) > 1e-8f)
+                return;
+            var bend = math.normalizesafe(tip.pivotDirection - axis * math.dot(tip.pivotDirection, axis));
+            parent.position += bend * (0.08f * math.distance(parent.position, tip.position));
+            particles[tip.parent] = parent;
         }
 
         private static float3 RecoverAgainstGravity(float3 position, float3 target, float3 pivot,
@@ -1028,9 +1463,19 @@ public sealed class ImitatedPhysics : MonoBehaviour
         private void Transport(float3 oldRoot, float3 newRoot, float4x4 motion, quaternion rotation)
         {
             var translation = newRoot - oldRoot;
+            bool adjustWorldTranslation = version == PhysBoneVersion.Version1_1 &&
+                integration == IntegrationType.Simplified && immobileType == ImmobileType.World && singleChain;
             for (int i = particles.Length - 1; i > 0; i--)
             {
                 var particle = particles[i];
+                float worldFollow = particle.immobile;
+                if (adjustWorldTranslation)
+                {
+                    // High Spring in Simplified allows more lag when the world
+                    // moves. Preserve both endpoints of the Immobile range.
+                    float springWeight = math.smoothstep(0.45f, 0.85f, particle.spring);
+                    worldFollow -= 0.14f * springWeight * math.min(worldFollow, 1f - worldFollow);
+                }
                 var arm = particle.position - oldRoot;
                 var rotationOffset = math.mul(rotation, arm) - arm;
                 var oldOffset = particle.position - particles[particle.parent].position;
@@ -1038,7 +1483,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 var follow = translation * attachmentFollow + rotationOffset * attachmentFollow;
                 var velocity = math.lerp(particle.velocity, math.mul(rotation, particle.velocity), attachmentFollow);
                 if (immobileType == ImmobileType.World)
-                    follow += particle.immobile * (1f - attachmentFollow) * worldMotion / steps;
+                    follow += worldFollow * (1f - attachmentFollow) * worldMotion / steps;
                 else if (particle.immobile > 0f)
                 {
                     follow = math.lerp(follow, math.transform(motion, particle.position) - particle.position,
@@ -1111,20 +1556,12 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
             if (shape.shape == ImitatedPhysicsCollider.Shape.Plane)
             {
-                var normal = shape.inside ? -shape.normal : shape.normal;
+                var normal = shape.normal;
                 // Only the tip can move. For a plane the signed clearance varies
                 // linearly along the segment, so moving the tip cannot fix a buried pivot.
                 float tipDistance = math.dot(tip - shape.a, normal);
                 return normal * math.max(0f, tipRadius - tipDistance);
             }
-            if (shape.inside)
-            {
-                var difference = tip - Closest(tip, shape.a, shape.b);
-                float length = math.length(difference);
-                float allowed = math.max(0f, shape.radius - tipRadius);
-                return length > allowed ? -difference * ((length - allowed) / length) : float3.zero;
-            }
-
             float t = 1f;
             var bonePoint = tip;
             var shapePoint = Closest(tip, shape.a, shape.b);

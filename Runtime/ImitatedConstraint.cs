@@ -27,7 +27,9 @@ public sealed class ImitatedConstraint : MonoBehaviour, IConstraint
     [Min(0)] public float smoothingFactor;
     public Axis positionAxes, rotationAxes, scaleAxes;
     public Vector3 positionAtRest, rotationAtRest, scaleAtRest = Vector3.one;
-    public Vector3 positionOffset, rotationOffset, scaleOffset;
+    public Vector3 positionOffset, rotationOffset;
+    public Vector3 scaleOffset = Vector3.one;
+    [HideInInspector] public bool useUnityScaleOffset;
     public Vector3 aimAxis = Vector3.forward, upAxis = Vector3.up, worldUpVector = Vector3.up;
     public AimConstraint.WorldUpType worldUpType;
     public Transform worldUpObject;
@@ -213,7 +215,12 @@ public sealed class ImitatedConstraint : MonoBehaviour, IConstraint
         }
         position += positionOffset;
         rotation *= Quaternion.Euler(rotationOffset);
-        scale += scaleOffset;
+        if (kind == Kind.Scale)
+        {
+            // VRC ScaleConstraint applies the offset factor twice. Unity applies it once.
+            var factor = useUnityScaleOffset ? scaleOffset : Vector3.Scale(scaleOffset, scaleOffset);
+            scale = Vector3.Scale(scale, factor);
+        }
     }
 
     private Quaternion Aim(Transform driven, Vector3 point)

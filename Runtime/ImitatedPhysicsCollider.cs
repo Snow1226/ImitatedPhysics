@@ -44,7 +44,7 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
         return new Geometry
         {
             a = (float3)(center - offset), b = (float3)(center + offset), normal = (float3)normal,
-            radius = r, shape = shapeType, inside = insideBounds, sphere = bonesAsSphere
+            radius = r, shape = shapeType, sphere = bonesAsSphere
         };
     }
 
@@ -53,7 +53,7 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
         public float3 a, b, normal;
         public float radius;
         public Shape shape;
-        public bool inside, sphere;
+        public bool sphere;
     }
 }
 
@@ -83,7 +83,7 @@ internal static class ImitatedPhysicsColliderSceneDrawing
 
     private static void Draw(ImitatedPhysicsCollider.Geometry geometry)
     {
-        var color = geometry.inside ? Color.cyan : new Color(1f, 0.8f, 0.14f);
+        var color = new Color(1f, 0.8f, 0.14f);
         var previousDepth = UnityEditor.Handles.zTest;
         try
         {
@@ -96,7 +96,7 @@ internal static class ImitatedPhysicsColliderSceneDrawing
                 var delta = b - a;
                 if (geometry.shape == ImitatedPhysicsCollider.Shape.Plane)
                 {
-                    DrawPlane(a, (Vector3)geometry.normal, geometry.inside);
+                    DrawPlane(a, (Vector3)geometry.normal);
                 }
                 else if (geometry.shape == ImitatedPhysicsCollider.Shape.Capsule && delta.sqrMagnitude > 1e-10f)
                 {
@@ -133,7 +133,7 @@ internal static class ImitatedPhysicsColliderSceneDrawing
         }
     }
 
-    private static void DrawPlane(Vector3 center, Vector3 normal, bool inside)
+    private static void DrawPlane(Vector3 center, Vector3 normal)
     {
         if (normal.sqrMagnitude < 1e-10f)
             return;
@@ -145,9 +145,8 @@ internal static class ImitatedPhysicsColliderSceneDrawing
         UnityEditor.Handles.DrawLine(center + x - z, center + x + z, 2f);
         UnityEditor.Handles.DrawLine(center + x + z, center - x + z, 2f);
         UnityEditor.Handles.DrawLine(center - x + z, center - x - z, 2f);
-        var direction = inside ? -normal : normal;
-        var tip = center + direction * size;
-        var arrowBase = tip - direction * (size * 0.22f);
+        var tip = center + normal * size;
+        var arrowBase = tip - normal * (size * 0.22f);
         UnityEditor.Handles.DrawLine(center, tip, 2f);
         UnityEditor.Handles.DrawLine(tip, arrowBase + x * 0.12f, 2f);
         UnityEditor.Handles.DrawLine(tip, arrowBase - x * 0.12f, 2f);
