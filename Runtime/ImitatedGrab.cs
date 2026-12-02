@@ -16,7 +16,7 @@ public sealed class ImitatedGrab : MonoBehaviour
     [Min(0f), Tooltip("Additional grab reach around this transform, in world units.")]
     public float grabRadius;
 
-    private const float GrabCurl = -0.6f;
+    private const float GrabCurl = -0.4f;
     private static int[] rightFingerMuscles;
     private static int[] leftFingerMuscles;
 
