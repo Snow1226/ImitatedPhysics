@@ -1,7 +1,7 @@
 {
   "name": "neigerium.imitatedphysics",
   "displayName": "Imitated Physics",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "unity": "2021.3",
   "description": "Alternative scripts for VRC PhysBone for use outside of VRC",
   "author": {
@@ -11,11 +11,9 @@
   "license": "GPL-3.0 license",
   "licenseUrl": "https://github.com/Snow1226/ImitatedPhysics/blob/main/LICENSE",
   "changelogUrl": "https://github.com/Snow1226/ImitatedPhysics/CHANGELOG.md",
-    "vpmDependencies": {
-        "com.unity.burst": "*",
-        "com.unity.collections": "*",
-        "com.unity.mathmatics": "*"
-    },
-  "dependencies": {
+  "vpmDependencies": {
+    "com.unity.burst": "*",
+    "com.unity.collections": "*",
+    "com.unity.mathmatics": "*"
   }
 }
