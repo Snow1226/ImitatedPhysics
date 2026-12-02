@@ -12,8 +12,5 @@
   "licenseUrl": "https://github.com/Snow1226/ImitatedPhysics/blob/main/LICENSE",
   "changelogUrl": "https://github.com/Snow1226/ImitatedPhysics/CHANGELOG.md",
   "vpmDependencies": {
-    "com.unity.burst": "*",
-    "com.unity.collections": "*",
-    "com.unity.mathmatics": "*"
   }
 }
