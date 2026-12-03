@@ -53,17 +53,27 @@ public sealed class ImitatedConstraint : MonoBehaviour, IConstraint
     private Vector3 bakedPosition, bakedScale;
     private Quaternion bakedRotation = Quaternion.identity;
     private Transform Target => target ? target : transform;
+    private Transform hiddenBone;
+    private readonly List<HiddenMesh> hiddenMeshes = new List<HiddenMesh>();
+    private static readonly Dictionary<SkinnedMeshRenderer, HiddenMesh> HiddenMeshes = new Dictionary<SkinnedMeshRenderer, HiddenMesh>();
 
     private void OnEnable() => Active.Add(this);
 
     private void OnDisable()
     {
         Active.Remove(this);
+        RestoreHiddenMesh();
         updatedFrame = -1;
         frozen = false;
     }
 
-    private void LateUpdate() => EvaluateInOrder(false);
+    private void LateUpdate()
+    {
+        if (!active)
+            RestoreHiddenMesh();
+        else
+            EvaluateInOrder(false);
+    }
 
     internal static void EvaluateBeforePhysics(Transform root)
     {
@@ -115,8 +125,139 @@ public sealed class ImitatedConstraint : MonoBehaviour, IConstraint
         return false;
     }
 
+    private void HideMeshPrimitives(Transform bone)
+    {
+        if (hiddenBone == bone)
+            return;
+
+        RestoreHiddenMesh();
+        hiddenBone = bone;
+        foreach (var renderer in bone.root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+        {
+            if (!renderer.sharedMesh || !renderer.sharedMesh.isReadable ||
+                Array.IndexOf(renderer.bones, bone) < 0)
+                continue;
+
+            if (!HiddenMeshes.TryGetValue(renderer, out var mesh))
+            {
+                mesh = new HiddenMesh(renderer);
+                HiddenMeshes.Add(renderer, mesh);
+            }
+            mesh.Add(bone);
+            hiddenMeshes.Add(mesh);
+        }
+    }
+
+    private void RestoreHiddenMesh()
+    {
+        foreach (var mesh in hiddenMeshes)
+            mesh.Remove(hiddenBone);
+        hiddenMeshes.Clear();
+        hiddenBone = null;
+    }
+
+    private sealed class HiddenMesh
+    {
+        private readonly SkinnedMeshRenderer renderer;
+        private readonly Mesh original;
+        private readonly Mesh instance;
+        private readonly Dictionary<Transform, int> hiddenBones = new Dictionary<Transform, int>();
+
+        public HiddenMesh(SkinnedMeshRenderer renderer)
+        {
+            this.renderer = renderer;
+            original = renderer.sharedMesh;
+            instance = Instantiate(original);
+            renderer.sharedMesh = instance;
+        }
+
+        public void Add(Transform bone)
+        {
+            hiddenBones.TryGetValue(bone, out int count);
+            hiddenBones[bone] = count + 1;
+            if (count == 0)
+                RefreshTriangles();
+        }
+
+        public void Remove(Transform bone)
+        {
+            int count = hiddenBones[bone];
+            if (count > 1)
+            {
+                hiddenBones[bone] = count - 1;
+                return;
+            }
+
+            hiddenBones.Remove(bone);
+            if (hiddenBones.Count != 0)
+            {
+                RefreshTriangles();
+                return;
+            }
+
+            HiddenMeshes.Remove(renderer);
+            if (renderer && renderer.sharedMesh == instance)
+                renderer.sharedMesh = original;
+            Destroy(instance);
+        }
+
+        private void RefreshTriangles()
+        {
+            if (!renderer || renderer.sharedMesh != instance || !original)
+                return;
+
+            var bones = renderer.bones;
+            var hideBone = new bool[bones.Length];
+            for (int i = 0; i < bones.Length; i++)
+                hideBone[i] = bones[i] && hiddenBones.ContainsKey(bones[i]);
+
+            var hideVertex = new bool[original.vertexCount];
+            var counts = original.GetBonesPerVertex();
+            var weights = original.GetAllBoneWeights();
+            int influence = 0;
+            for (int vertex = 0; vertex < counts.Length; vertex++)
+            {
+                for (int i = 0; i < counts[vertex]; i++)
+                {
+                    var entry = weights[influence++];
+                    if (entry.weight > 0f && (uint)entry.boneIndex < (uint)hideBone.Length && hideBone[entry.boneIndex])
+                        hideVertex[vertex] = true;
+                }
+            }
+
+            var indices = new List<int>();
+            for (int subMesh = 0; subMesh < original.subMeshCount; subMesh++)
+            {
+                if (original.GetTopology(subMesh) != MeshTopology.Triangles)
+                    continue;
+                var triangles = original.GetTriangles(subMesh);
+                indices.Clear();
+                for (int i = 0; i < triangles.Length; i += 3)
+                {
+                    if (hideVertex[triangles[i]] || hideVertex[triangles[i + 1]] || hideVertex[triangles[i + 2]])
+                        continue;
+                    indices.Add(triangles[i]);
+                    indices.Add(triangles[i + 1]);
+                    indices.Add(triangles[i + 2]);
+                }
+                instance.SetTriangles(indices, subMesh, false);
+            }
+        }
+    }
+
     private void Evaluate(Transform driven)
     {
+        if (kind == Kind.Scale && float.IsNaN(weight))
+        {
+            // Modular Avatar uses NaN weight to cull primitives skinned to this bone.
+            // Unity Transform setters require finite values.
+            HideMeshPrimitives(driven);
+            return;
+        }
+        RestoreHiddenMesh();
+        if (float.IsNaN(weight) || float.IsInfinity(weight))
+            return;
+
         var parent = driven.parent;
         Vector3 position;
         Quaternion rotation;
@@ -176,7 +317,7 @@ public sealed class ImitatedConstraint : MonoBehaviour, IConstraint
         foreach (var entry in sources)
         {
             var source = entry.transform;
-            if (!source || Mathf.Approximately(entry.weight, 0f))
+            if (!source || float.IsNaN(entry.weight) || float.IsInfinity(entry.weight) || Mathf.Approximately(entry.weight, 0f))
                 continue;
             var rotationSample = solveInLocalSpace ? source.localRotation : source.rotation;
             var positionSample = solveInLocalSpace ? source.localPosition : source.position;
