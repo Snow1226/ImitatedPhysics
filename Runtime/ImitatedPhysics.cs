@@ -665,7 +665,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
         return false;
     }
 
-    private void LateUpdate() => SimulateInOrder();
+    private void Update() => SimulateInOrder();
 
     private void SimulateInOrder()
     {

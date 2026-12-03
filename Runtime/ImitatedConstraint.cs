@@ -67,7 +67,7 @@ public sealed class ImitatedConstraint : MonoBehaviour, IConstraint
         frozen = false;
     }
 
-    private void LateUpdate()
+    private void Update()
     {
         if (!active)
             RestoreHiddenMesh();
