@@ -13,6 +13,7 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
     [Min(0)] public float height = 2f;
     public Vector3 position;
     public Vector3 rotation;
+    [Tooltip("Keep bones inside Sphere and Capsule colliders. This setting is ignored for Plane colliders.")]
     public bool insideBounds;
     public bool bonesAsSphere;
     [Tooltip("Also collides with Imitated Physics components that allow avatar collisions.")]
@@ -44,7 +45,8 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
         return new Geometry
         {
             a = (float3)(center - offset), b = (float3)(center + offset), normal = (float3)normal,
-            radius = r, shape = shapeType, sphere = bonesAsSphere
+            radius = r, shape = shapeType, sphere = bonesAsSphere,
+            inside = insideBounds && shapeType != Shape.Plane
         };
     }
 
@@ -53,7 +55,7 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
         public float3 a, b, normal;
         public float radius;
         public Shape shape;
-        public bool sphere;
+        public bool sphere, inside;
     }
 }
 
@@ -83,7 +85,7 @@ internal static class ImitatedPhysicsColliderSceneDrawing
 
     private static void Draw(ImitatedPhysicsCollider.Geometry geometry)
     {
-        var color = new Color(1f, 0.8f, 0.14f);
+        var color = geometry.inside ? Color.cyan : new Color(1f, 0.8f, 0.14f);
         var previousDepth = UnityEditor.Handles.zTest;
         try
         {

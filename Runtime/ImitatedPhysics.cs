@@ -1562,6 +1562,15 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 float tipDistance = math.dot(tip - shape.a, normal);
                 return normal * math.max(0f, tipRadius - tipDistance);
             }
+            if (shape.inside)
+            {
+                var difference = tip - Closest(tip, shape.a, shape.b);
+                float distanceFromAxis = math.length(difference);
+                float allowed = math.max(0f, shape.radius - tipRadius);
+                return distanceFromAxis > allowed
+                    ? -difference * ((distanceFromAxis - allowed) / distanceFromAxis) : float3.zero;
+            }
+
             float t = 1f;
             var bonePoint = tip;
             var shapePoint = Closest(tip, shape.a, shape.b);
