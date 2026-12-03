@@ -1,3 +1,7 @@
+## v.0.1.4
+- 適用タイミングをLateUpdateからUpdateに変更。
+- ScaleConstraintのWeightがNaNの場合の処理を追加。
+
 ## v.0.1.3
 - InsideBoundsが機能していなかった問題の修正
 
