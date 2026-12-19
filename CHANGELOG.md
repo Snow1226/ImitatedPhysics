@@ -1,3 +1,6 @@
+## v.0.1.5
+- Limitの回転計算順が変わっていた問題の修正。
+
 ## v.0.1.4
 - 適用タイミングをLateUpdateからUpdateに変更。
 - ScaleConstraintのWeightがNaNの場合の処理を追加。

@@ -147,7 +147,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
         public int parent;
         public bool pinned, restingContact;
         public float3 position, velocity, rest, direction, pivotDirection, previousOffset;
-        public quaternion limitFrame;
+        public quaternion limitOffset, limitFrame;
         public quaternion chainRotation;
         public float3 restGravityLocal, restGravityWorld;
         public float pull, spring, momentum, stiffness, gravity, falloff, immobile, radius, segmentRadius;
@@ -371,7 +371,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
             particles[i] = new Particle
             {
                 parent = node.parent, pinned = node.pinned, position = (float3)rest,
-                limitFrame = ToMath(Quaternion.Euler(angle)),
+                limitOffset = LimitOffset(angle),
                 restGravityLocal = parent != null
                     ? (float3)(Quaternion.Inverse(parent.bone.rotation) * Vector3.down)
                     : new float3(0f, -1f, 0f),
@@ -415,6 +415,17 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
     private static float Value(float value, AnimationCurve curve, float t)
         => curve == null || curve.length == 0 ? value : value * curve.Evaluate(t);
+
+    // PhysBone applies X, Y, Z in order in the segment's local frame.
+    private static quaternion LimitOffset(Vector3 degrees) =>
+        quaternion.EulerXYZ(math.radians((float3)degrees));
+
+    private static quaternion WorldLimitFrame(Transform joint, Vector3 delta, quaternion offset)
+    {
+        var localAxis = joint.InverseTransformDirection(delta).normalized;
+        var basis = joint.rotation * Quaternion.FromToRotation(Vector3.up, localAxis);
+        return math.mul(ToMath(basis), offset);
+    }
 
     private Vector3 LimitRotation(float t) => new Vector3(
         Value(limitRotation.x, limitRotationXCurve, t),
@@ -465,6 +476,8 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
                 // The local Y axis follows the original segment.
                 particle.pivotDirection = forward;
+                if (limitType != LimitType.None)
+                    particle.limitFrame = WorldLimitFrame(parent, (Vector3)particle.direction, particle.limitOffset);
             }
             particles[i] = particle;
         }
@@ -872,11 +885,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
     private void DrawLimit(Transform joint, Vector3 delta, float t)
     {
-        var axis = delta.normalized;
-        var right = Vector3.Cross(axis, joint.forward);
-        if (right.sqrMagnitude < 1e-8f)
-            right = Vector3.Cross(axis, joint.right);
-        var frame = Quaternion.LookRotation(Vector3.Cross(right, axis), axis) * Quaternion.Euler(LimitRotation(t));
+        Quaternion frame = WorldLimitFrame(joint, delta, LimitOffset(LimitRotation(t)));
         float pitch = Mathf.Deg2Rad * Mathf.Clamp(limitType == LimitType.Polar
             ? Value(maxPitch, maxPitchCurve, t) : Value(maxAngle, maxAngleCurve, t), 0, 180);
         float yaw = Mathf.Deg2Rad * Mathf.Clamp(Value(maxYaw, maxYawCurve, t), 0, 180);
@@ -1234,7 +1243,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         }
                         segmentLength = math.clamp(wanted, min, max);
                     }
-                    var frame = math.mul(quaternion.LookRotationSafe(math.mul(inherited, p.pivotDirection), axis), p.limitFrame);
+                    var frame = math.mul(inherited, p.limitFrame);
                     candidate = Constrain(candidate, parent.position, axis, frame, segmentLength, p);
 
                     if (tippingWeight > 0f)
@@ -1384,7 +1393,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     float length = math.distance(p.positionBeforeGrabSolve, parent.positionBeforeGrabSolve);
                     var inherited = parent.chainRotation;
                     var axis = math.mul(inherited, math.normalizesafe(p.direction, new float3(0f, 1f, 0f)));
-                    var frame = math.mul(quaternion.LookRotationSafe(math.mul(inherited, p.pivotDirection), axis), p.limitFrame);
+                    var frame = math.mul(inherited, p.limitFrame);
                     var constrained = Constrain(p.position, parent.position, axis, frame, length, p);
                     for (int c = 0; c < colliderCount; c++)
                         constrained += Push(parent.position, constrained,
