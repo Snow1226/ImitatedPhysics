@@ -143,7 +143,7 @@ public sealed class ImitatedGrab : MonoBehaviour
     private void Release()
     {
         if (target && target.IsGrabbedBy(transform))
-            target.ReleaseGrabs();
+            target.ReleaseGrab(transform);
         target = null;
     }
 }

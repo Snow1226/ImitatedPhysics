@@ -110,10 +110,16 @@ public sealed class ImitatedPhysics : MonoBehaviour
     private Vector3 previousWorldPosition;
     private Matrix4x4 previousParentInverse;
     private Quaternion previousRootRotation;
-    private int grabbed = -1;
+    private struct Grip
+    {
+        public Transform hand;
+        public int segment;
+        public Vector3 offset;
+        public float3 Target => hand ? (float3)hand.TransformPoint(offset) : float3.zero;
+    }
+
+    private Grip firstGrip, secondGrip;
     private int posed = -1;
-    private Transform hand;
-    private Vector3 handOffset;
     private Vector3 posePosition;
 
     private Transform Root => rootTransform ? rootTransform : transform;
@@ -129,7 +135,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
     }
     private Transform WorldReference => Root.root;
     private bool NeedsRebuild => dirty || (!retainedSkinningLeaf && !particles.IsCreated);
-    public bool IsGrabbed => grabbed >= 0 && hand;
+    public bool IsGrabbed => firstGrip.hand || secondGrip.hand;
     public bool IsPosed => posed >= 0;
 
     private sealed class Node
@@ -556,7 +562,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
 
     public bool TryGrab(Transform bone, Transform handTransform, Vector3 contact, Transform actorOwner = null)
     {
-        if (!isActiveAndEnabled || !bone || !handTransform || IsGrabbed ||
+        if (!isActiveAndEnabled || !bone || !handTransform || !CanGrab(handTransform) ||
             allowGrabbing == Permission.False)
             return false;
 
@@ -581,7 +587,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
         float distance = float.PositiveInfinity;
         foreach (var chain in Active)
         {
-            if (!chain.isActiveAndEnabled || !chain.OwnsRoot() || chain.IsGrabbed ||
+            if (!chain.isActiveAndEnabled || !chain.OwnsRoot() || !chain.CanGrab(handTransform) ||
                 chain.allowGrabbing != Permission.True)
                 continue;
 
@@ -598,7 +604,21 @@ public sealed class ImitatedPhysics : MonoBehaviour
         return target;
     }
 
-    internal bool IsGrabbedBy(Transform handTransform) => IsGrabbed && hand == handTransform;
+    internal bool IsGrabbedBy(Transform source) =>
+        source && (firstGrip.hand == source || secondGrip.hand == source);
+
+    private bool CanGrab(Transform source) =>
+        (!firstGrip.hand || !secondGrip.hand) && !IsGrabbedBy(source);
+
+    private void CompactGrips()
+    {
+        if (!secondGrip.hand) secondGrip = default;
+        if (!firstGrip.hand)
+        {
+            firstGrip = secondGrip;
+            secondGrip = default;
+        }
+    }
 
     private int FindGrabSegment(Transform bone, Vector3 contact, float reach, ref float distance)
     {
@@ -638,25 +658,38 @@ public sealed class ImitatedPhysics : MonoBehaviour
     private void GrabSegment(int segment, Transform handTransform)
     {
         if (posed == segment) ReleasePoses();
-        grabbed = segment;
-        hand = handTransform;
-        handOffset = snapToHand ? Vector3.zero : hand.InverseTransformPoint((Vector3)particles[segment].position);
+        CompactGrips();
+        var grip = new Grip
+        {
+            hand = handTransform, segment = segment,
+            offset = snapToHand ? Vector3.zero : handTransform.InverseTransformPoint((Vector3)particles[segment].position)
+        };
+        if (firstGrip.hand) secondGrip = grip;
+        else firstGrip = grip;
     }
 
     public bool TryPose()
     {
         if (!IsGrabbed || allowPosing == Permission.False)
             return false;
-        posed = grabbed;
-        posePosition = Root.InverseTransformPoint((Vector3)particles[grabbed].position);
-        ReleaseGrabs();
+        CompactGrips();
+        posed = firstGrip.segment;
+        posePosition = Root.InverseTransformPoint((Vector3)particles[posed].position);
+        if (secondGrip.segment == posed) secondGrip = default;
+        ReleaseGrab(firstGrip.hand);
         return true;
+    }
+
+    public void ReleaseGrab(Transform source)
+    {
+        if (firstGrip.hand == source) firstGrip = default;
+        if (secondGrip.hand == source) secondGrip = default;
+        CompactGrips();
     }
 
     public void ReleaseGrabs()
     {
-        grabbed = -1;
-        hand = null;
+        firstGrip = secondGrip = default;
     }
 
     public void ReleasePoses() => posed = -1;
@@ -715,10 +748,15 @@ public sealed class ImitatedPhysics : MonoBehaviour
         SimulatePlaneColliderOwners();
         SampleRestPose();
         SampleColliders();
-        if (grabbed >= 0 && !hand)
-            ReleaseGrabs();
+        if (firstGrip.segment != 0 || secondGrip.segment != 0)
+            CompactGrips();
 
-        Vector3 anchor = Root.position;
+        var root = Root;
+        var parent = root.parent;
+        Vector3 anchor = root.position;
+        var rootRotation = root.rotation;
+        var worldPosition = root.root.position;
+        var parentInverse = parent ? parent.worldToLocalMatrix : Matrix4x4.identity;
         bool advancedStretch = version == PhysBoneVersion.Version1_1 && integrationType == IntegrationType.Advanced;
         bool gravityDrivenBranches = version == PhysBoneVersion.Version1_1 &&
             integrationType == IntegrationType.Simplified && !singleChain && accumulateChainRotation &&
@@ -740,16 +778,28 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 particles[i] = particle;
             }
             previousAnchor = anchor;
-            previousWorldPosition = WorldReference.position;
-            previousParentInverse = Root.parent ? Root.parent.worldToLocalMatrix : Matrix4x4.identity;
-            previousRootRotation = Root.rotation;
+            previousWorldPosition = worldPosition;
+            previousParentInverse = parentInverse;
+            previousRootRotation = rootRotation;
         }
         if (steps > 0)
         {
-            Vector3 worldPosition = WorldReference.position;
-            Matrix4x4 parentMatrix = Root.parent ? Root.parent.localToWorldMatrix : Matrix4x4.identity;
+            Matrix4x4 parentMatrix = parent ? parent.localToWorldMatrix : Matrix4x4.identity;
             Matrix4x4 parentMotion = parentMatrix * previousParentInverse;
             var worldMotion = (float3)(worldPosition - previousWorldPosition);
+            // Parent indices precede children. Solve the proximal grip first regardless of closing order.
+            var a = firstGrip;
+            var b = secondGrip;
+            if (b.segment > 0 && b.segment < a.segment) (a, b) = (b, a);
+            var targetA = a.Target;
+            var targetB = b.Target;
+            if (a.segment > 0 && a.segment == b.segment)
+            {
+                // A single particle can only have one position.
+                targetA = (targetA + targetB) * 0.5f;
+                b = default;
+            }
+            // Solve inline so the next constraint sees ApplyPose in the original order.
             new Simulate
             {
                 particles = particles, colliders = colliderData, colliderCount = geometry.Count,
@@ -757,19 +807,19 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 singleChain = singleChain,
                 accumulateChainRotation = accumulateChainRotation,
                 steps = steps, deltaTime = elapsed / steps, start = (float3)previousAnchor, end = (float3)anchor,
-                grabbed = grabbed, posed = posed, immobileType = immobileType,
+                grabbed = a.segment, otherGrabbed = b.segment, posed = posed, immobileType = immobileType,
                 radiusScale = RadiusScale,
                 worldMotion = worldMotion,
-                rootMotion = ToMath(Root.rotation * Quaternion.Inverse(previousRootRotation)),
-                attachmentFollow = Root.parent ? AttachmentFollow : 1f,
+                rootMotion = ToMath(rootRotation * Quaternion.Inverse(previousRootRotation)),
+                attachmentFollow = parent ? AttachmentFollow : 1f,
                 parentMotion = new float4x4((float4)parentMotion.GetColumn(0), (float4)parentMotion.GetColumn(1),
                     (float4)parentMotion.GetColumn(2), (float4)parentMotion.GetColumn(3)),
-                grabTarget = IsGrabbed ? (float3)hand.TransformPoint(handOffset) : float3.zero,
-                poseTarget = posed >= 0 ? (float3)Root.TransformPoint(posePosition) : float3.zero
-            }.Schedule().Complete();
+                grabTarget = targetA, otherTarget = targetB,
+                poseTarget = posed >= 0 ? (float3)root.TransformPoint(posePosition) : float3.zero
+            }.Run();
             previousWorldPosition = worldPosition;
-            previousParentInverse = Root.parent ? Root.parent.worldToLocalMatrix : Matrix4x4.identity;
-            previousRootRotation = Root.rotation;
+            previousParentInverse = parentInverse;
+            previousRootRotation = rootRotation;
             previousAnchor = anchor;
             ApplyPose();
         }
@@ -951,8 +1001,8 @@ public sealed class ImitatedPhysics : MonoBehaviour
     {
         public NativeArray<Particle> particles;
         [ReadOnly] public NativeArray<ImitatedPhysicsCollider.Geometry> colliders;
-        public int colliderCount, steps, grabbed, posed;
-        public float3 start, end, grabTarget, poseTarget, worldMotion;
+        public int colliderCount, steps, grabbed, otherGrabbed, posed;
+        public float3 start, end, grabTarget, otherTarget, poseTarget, worldMotion;
         public float4x4 parentMotion;
         public quaternion rootMotion;
         public ImmobileType immobileType;
@@ -1014,12 +1064,13 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         continue;
                     }
 
+                    bool isHeld = i == grabbed || i == otherGrabbed;
                     var previous = p.position;
                     float momentumAfterImpulse = 1f;
                     float settlingWeight = 0f;
                     float pullMomentumDamping = 0f;
                     float verticalAttachmentFollow = 0f;
-                    if (stabilizeShortLinks && i != grabbed && i != posed)
+                    if (stabilizeShortLinks && !isHeld && i != posed)
                     {
                         var pivotMovement = parent.position + p.previousOffset - previous;
                         float parentLength = math.length(parent.direction);
@@ -1075,7 +1126,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     float tippingWeight = 0f;
                     float uprightReturn = 0f;
                     if (!legacy && !advanced && particles.Length == 2 && limit == LimitType.Angle &&
-                        p.falloff > 0f && i != grabbed && i != posed &&
+                        p.falloff > 0f && !isHeld && i != posed &&
                         math.dot(axis, p.restGravityWorld) * math.sign(p.gravity) < 0f)
                     {
                         // A constrained segment that faces against gravity stays off its
@@ -1102,7 +1153,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     }
                     float effectivePull = math.saturate(p.pull * (1f + 0.85f * uprightReturn));
                     if (advanced && !legacy && particles.Length == 2 && limit == LimitType.None &&
-                        math.abs(p.gravity) < 1e-6f && p.immobile <= 0f && i != grabbed && i != posed)
+                        math.abs(p.gravity) < 1e-6f && p.immobile <= 0f && !isHeld && i != posed)
                     {
                         // A stiff single segment retains its orientation during a turn.
                         // Keep full Pull available, but let stiffness resist a partial pull.
@@ -1111,7 +1162,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     }
                     float spring = p.spring;
                     if (!advanced && !legacy && particles.Length == 2 && limit == LimitType.Hinge &&
-                        i != grabbed && i != posed)
+                        !isHeld && i != posed)
                     {
                         // A tight hinge limits how much swing can build up on a single link.
                         // Keep strong springs responsive instead of letting them stay at the stop.
@@ -1134,7 +1185,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         : 0f;
                     // Legacy Simplified restores faster than either newer Simplified or Advanced.
                     float recoveryRate = legacy && !advanced ? 1.48f : RecoveryScale;
-                    if (clothDamping > 0f && i != grabbed && i != posed)
+                    if (clothDamping > 0f && !isHeld && i != posed)
                     {
                         // A lifted hanging branch should fall back under gravity
                         // without accelerating its small movements near vertical.
@@ -1157,8 +1208,8 @@ public sealed class ImitatedPhysics : MonoBehaviour
                             math.lerp(axis, down * math.sign(gravity), math.abs(gravity)), axis);
                         target = parent.position + gravityAxis * length;
                     }
-                    if (i == grabbed)
-                        target = grabTarget;
+                    if (isHeld)
+                        target = i == grabbed ? grabTarget : otherTarget;
 
                     float momentumRetention = advanced ? p.momentum : spring * (0.8f + 0.25f * spring);
                     momentumRetention *= 1f - 0.46f * clothDamping;
@@ -1189,12 +1240,12 @@ public sealed class ImitatedPhysics : MonoBehaviour
                         if (legacy)
                             stiffness *= 1f - 2f * math.max(0f, stiffness - 0.2f) * (1f - stiffness);
                         float hold = 1f - math.pow(1f - stiffness, frameTime);
-                        if (i != grabbed && i != posed)
+                        if (!isHeld && i != posed)
                             candidate = math.lerp(candidate, held, hold);
                     }
 
                     var beforePull = candidate;
-                    candidate = !legacy && math.abs(gravity) > 0f && i != grabbed
+                    candidate = !legacy && math.abs(gravity) > 0f && !isHeld
                         ? RecoverAgainstGravity(candidate, target, parent.position, p.pivotDirection, recovery)
                         : math.lerp(candidate, target, recovery);
                     if (legacy)
@@ -1207,11 +1258,11 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     // Pull still changes the pose, but its correction should not fully
                     // accumulate as momentum in a world-immobile Advanced chain.
                     var pullDisplacement = candidate - beforePull;
-                    bool interacting = i == grabbed || i == posed;
-                    if (i == grabbed)
+                    bool interacting = isHeld || i == posed;
+                    if (isHeld)
                     {
                         float strength = p.grab >= 0.999f ? 1f : 1f - math.exp(-p.grab * 38f * deltaTime);
-                        candidate = math.lerp(candidate, grabTarget, strength);
+                        candidate = math.lerp(candidate, target, strength);
                     }
                     if (i == posed)
                         candidate = poseTarget;
@@ -1323,10 +1374,26 @@ public sealed class ImitatedPhysics : MonoBehaviour
             }
 
             if (grabbed > 0)
-                SolveGrabChain();
+            {
+                int shared = 0;
+                if (otherGrabbed > 0)
+                {
+                    // Keep the common path fixed when solving separate branches.
+                    int a = grabbed, b = otherGrabbed;
+                    while (a != b)
+                    {
+                        if (a > b) a = particles[a].parent;
+                        else b = particles[b].parent;
+                    }
+                    shared = a;
+                }
+                SolveGrabChain(grabbed, grabTarget, shared == grabbed ? 0 : shared);
+                if (otherGrabbed > 0)
+                    SolveGrabChain(otherGrabbed, otherTarget, shared);
+            }
         }
 
-        private void SolveGrabChain()
+        private void SolveGrabChain(int grabbed, float3 grabTarget, int stopAt)
         {
             var tip = particles[grabbed];
             int anchor = tip.parent;
@@ -1334,7 +1401,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
                 return;
 
             // A pinned branch start is an anchor just like the root.
-            while (anchor > 0 && !particles[anchor].pinned)
+            while (anchor > 0 && anchor != stopAt && !particles[anchor].pinned)
                 anchor = particles[anchor].parent;
 
             for (int i = 0; i < particles.Length; i++)
@@ -1362,7 +1429,8 @@ public sealed class ImitatedPhysics : MonoBehaviour
                     FromTo(anchorParticle.direction, anchorPosition - particles[anchorParticle.parent].position);
             }
 
-            SeedGrabBend(anchorPosition, target);
+            if (tip.parent != anchor)
+                SeedGrabBend(grabbed, anchorPosition, target);
             for (int pass = 0; pass < 8; pass++)
             {
                 var p = particles[grabbed];
@@ -1423,7 +1491,7 @@ public sealed class ImitatedPhysics : MonoBehaviour
             }
         }
 
-        private void SeedGrabBend(float3 anchor, float3 target)
+        private void SeedGrabBend(int grabbed, float3 anchor, float3 target)
         {
             var tip = particles[grabbed];
             var offset = tip.position - anchor;

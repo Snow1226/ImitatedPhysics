@@ -27,13 +27,36 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
 
     internal Transform Root => rootTransform ? rootTransform : transform;
 
+    private bool sampled;
+    private Matrix4x4 sampledMatrix, sampledInverse;
+    private Vector3 sampledPosition, sampledRotation;
+    private float sampledRadius, sampledHeight;
+    private Geometry cached;
+
     internal Geometry Sample()
     {
         var root = Root;
+        // Earlier chains and constraints can move this collider even within a frame.
+        // Use exact equality, without consuming Transform.hasChanged.
+        var matrix = root.localToWorldMatrix;
+        var inverse = root.worldToLocalMatrix;
+        if (sampled && sampledMatrix.Equals(matrix) && sampledInverse.Equals(inverse) &&
+            sampledPosition.Equals(position) && sampledRotation.Equals(rotation) &&
+            sampledRadius == radius && sampledHeight == height && cached.shape == shapeType &&
+            cached.sphere == bonesAsSphere && cached.inside == (insideBounds && shapeType != Shape.Plane))
+            return cached;
+
+        sampledMatrix = matrix;
+        sampledInverse = inverse;
+        sampledPosition = position;
+        sampledRotation = rotation;
+        sampledRadius = radius;
+        sampledHeight = height;
+        sampled = true;
         var center = root.TransformPoint(position);
         var orientation = Quaternion.Euler(rotation);
         var axis = root.TransformVector(orientation * Vector3.up);
-        var normal = root.worldToLocalMatrix.transpose.MultiplyVector(orientation * Vector3.up).normalized;
+        var normal = inverse.transpose.MultiplyVector(orientation * Vector3.up).normalized;
         float scale = Mathf.Max(root.TransformVector(orientation * Vector3.right).magnitude,
             root.TransformVector(orientation * Vector3.forward).magnitude);
         if (shapeType == Shape.Sphere)
@@ -42,7 +65,7 @@ public sealed class ImitatedPhysicsCollider : MonoBehaviour
         var offset = shapeType == Shape.Capsule
             ? axis.normalized * Mathf.Max(0f, height * axis.magnitude * 0.5f - r)
             : Vector3.zero;
-        return new Geometry
+        return cached = new Geometry
         {
             a = (float3)(center - offset), b = (float3)(center + offset), normal = (float3)normal,
             radius = r, shape = shapeType, sphere = bonesAsSphere,
